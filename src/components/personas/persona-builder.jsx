@@ -1,0 +1,793 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
+import {
+  ArrowLeftIcon,
+  AudioLinesIcon,
+  CheckIcon,
+  FileTextIcon,
+  Loader2Icon,
+  Trash2Icon,
+  UploadIcon,
+  UserRoundIcon,
+  XIcon,
+} from "lucide-react";
+import { toast } from "sonner";
+import { cn } from "cn";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { VOICES, getVoice } from "@/lib/voices";
+import {
+  KNOWLEDGE_ACCEPT,
+  KNOWLEDGE_TYPES,
+  MAX_DOCUMENTS,
+  MAX_DOCUMENT_BYTES,
+  fileExtension,
+} from "@/lib/knowledge";
+
+const EDITABLE = ["name", "systemPrompt", "avatarId", "voiceId"];
+
+export function PersonaBuilder() {
+  const { id } = useParams();
+  const avatarId = useSearchParams().get("avatarId");
+  // Keyed so all state resets when switching between personas.
+  return (
+    <Builder key={id ?? "new"} personaId={id ?? null} initialAvatarId={avatarId} />
+  );
+}
+
+function Builder({ personaId, initialAvatarId }) {
+  const router = useRouter();
+  const isNew = !personaId;
+
+  const [status, setStatus] = useState(isNew ? "ready" : "loading"); // loading | ready | notfound | error
+  const [saved, setSaved] = useState(null);
+  const [draft, setDraft] = useState({
+    name: "",
+    systemPrompt: "",
+    avatarId: initialAvatarId,
+    voiceId: null,
+  });
+  const [documents, setDocuments] = useState([]);
+  const [pending, setPending] = useState([]); // [{ key, file }]
+  const [removed, setRemoved] = useState([]); // document ids
+  const [avatars, setAvatars] = useState(null);
+  const [panel, setPanel] = useState(null); // "avatar" | "voice" | null
+  const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    fetch("/api/avatars")
+      .then((res) => (res.ok ? res.json() : { avatars: [] }))
+      .then((data) => setAvatars(data.avatars))
+      .catch(() => setAvatars([]));
+  }, []);
+
+  useEffect(() => {
+    if (isNew) return;
+    let cancelled = false;
+    Promise.all([
+      fetch(`/api/personas/${personaId}`),
+      fetch(`/api/personas/${personaId}/documents`),
+    ])
+      .then(async ([pRes, dRes]) => {
+        if (cancelled) return;
+        if (pRes.status === 404) return setStatus("notfound");
+        if (!pRes.ok || !dRes.ok) throw new Error();
+        const { persona } = await pRes.json();
+        const { documents } = await dRes.json();
+        if (cancelled) return;
+        setSaved(persona);
+        setDraft(pick(persona));
+        setDocuments(documents);
+        setStatus("ready");
+      })
+      .catch(() => !cancelled && setStatus("error"));
+    return () => {
+      cancelled = true;
+    };
+  }, [isNew, personaId]);
+
+  const changes = saved
+    ? Object.fromEntries(
+        EDITABLE.filter((k) => draft[k] !== saved[k]).map((k) => [k, draft[k]]),
+      )
+    : pick(draft);
+  const dirty =
+    isNew ||
+    Object.keys(changes).length > 0 ||
+    pending.length > 0 ||
+    removed.length > 0;
+  const hasUnsaved = isNew
+    ? Boolean(draft.name || draft.systemPrompt || pending.length)
+    : dirty;
+
+  useEffect(() => {
+    if (!hasUnsaved) return;
+    const warn = (e) => e.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [hasUnsaved]);
+
+  const visibleDocs = documents.filter((d) => !removed.includes(d.id));
+  const selectedAvatar =
+    avatars?.find((a) => a.id === draft.avatarId) ??
+    (saved?.avatar?.id === draft.avatarId ? saved.avatar : null);
+  const selectedVoice = getVoice(draft.voiceId);
+
+  const set = (key) => (value) => setDraft((d) => ({ ...d, [key]: value }));
+
+  function addFiles(fileList) {
+    const files = Array.from(fileList);
+    let room = MAX_DOCUMENTS - visibleDocs.length - pending.length;
+    const accepted = [];
+    for (const file of files) {
+      if (!KNOWLEDGE_TYPES[fileExtension(file.name)]) {
+        toast.error(`${file.name}: unsupported file type`);
+      } else if (file.size === 0) {
+        toast.error(`${file.name}: file is empty`);
+      } else if (file.size > MAX_DOCUMENT_BYTES) {
+        toast.error(`${file.name}: larger than ${formatBytes(MAX_DOCUMENT_BYTES)}`);
+      } else if (room <= 0) {
+        toast.error(`A persona can have at most ${MAX_DOCUMENTS} documents.`);
+        break;
+      } else {
+        accepted.push({ key: crypto.randomUUID(), file });
+        room--;
+      }
+    }
+    if (accepted.length) setPending((p) => [...p, ...accepted]);
+  }
+
+  async function save(e) {
+    e?.preventDefault();
+    if (!draft.name.trim()) {
+      setError("Give your persona a name.");
+      return;
+    }
+    setSaving(true);
+    setError("");
+    try {
+      let persona = saved;
+      if (isNew || Object.keys(changes).length > 0) {
+        const res = await fetch(isNew ? "/api/personas" : `/api/personas/${personaId}`, {
+          method: isNew ? "POST" : "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(changes),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || "Couldn't save the persona.");
+        persona = data.persona;
+      }
+
+      for (const docId of removed) {
+        await fetch(`/api/personas/${persona.id}/documents/${docId}`, {
+          method: "DELETE",
+        });
+      }
+
+      const failed = [];
+      const uploaded = [];
+      for (const item of pending) {
+        const body = new FormData();
+        body.append("file", item.file);
+        const res = await fetch(`/api/personas/${persona.id}/documents`, {
+          method: "POST",
+          body,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) uploaded.push(data.document);
+        else {
+          failed.push(item);
+          toast.error(`${item.file.name}: ${data.error || "upload failed"}`);
+        }
+      }
+
+      if (isNew) {
+        toast.success("Persona created");
+        router.replace(`/dashboard/build/${persona.id}`);
+        return;
+      }
+      setSaved(persona);
+      setDraft(pick(persona));
+      setDocuments((docs) => [
+        ...uploaded,
+        ...docs.filter((d) => !removed.includes(d.id)),
+      ]);
+      setRemoved([]);
+      setPending(failed);
+      if (failed.length === 0) toast.success("Persona saved");
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function remove() {
+    if (!window.confirm(`Delete "${saved.name}"? This can't be undone.`)) return;
+    setDeleting(true);
+    try {
+      const res = await fetch(`/api/personas/${personaId}`, { method: "DELETE" });
+      if (!res.ok) throw new Error();
+      toast.success("Persona deleted");
+      router.push("/dashboard/personas");
+    } catch {
+      setError("Couldn't delete the persona.");
+      setDeleting(false);
+    }
+  }
+
+  if (status !== "ready") {
+    return (
+      <div className="flex flex-col items-center gap-3 py-24 text-center text-sm text-muted-foreground">
+        {status === "loading" ? (
+          <Loader2Icon className="size-5 animate-spin" />
+        ) : (
+          <>
+            <p>
+              {status === "notfound"
+                ? "This persona doesn't exist."
+                : "Couldn't load this persona."}
+            </p>
+            <Button variant="outline" size="sm" nativeButton={false} render={<Link href="/dashboard/personas" />}>
+              Back to personas
+            </Button>
+          </>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col lg:h-[calc(100dvh-3.5rem-1px)] lg:flex-row">
+      {/* Builder form */}
+      <form
+        onSubmit={save}
+        className="flex min-w-0 flex-1 flex-col gap-6 p-6 lg:overflow-y-auto"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex min-w-0 items-center gap-3">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              nativeButton={false}
+              render={<Link href="/dashboard/personas" aria-label="Back to personas" />}
+            >
+              <ArrowLeftIcon />
+            </Button>
+            <div className="min-w-0">
+              <h1 className="truncate text-2xl font-semibold tracking-tight">
+                {isNew ? "Build a persona" : saved.name}
+              </h1>
+              {!isNew && (
+                <p className="font-mono text-xs text-muted-foreground">{saved.id}</p>
+              )}
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {!isNew && dirty && <Badge variant="outline">Unsaved changes</Badge>}
+            {!isNew && (
+              <Button
+                type="button"
+                variant="destructive"
+                size="icon"
+                onClick={remove}
+                disabled={deleting}
+                aria-label="Delete persona"
+              >
+                {deleting ? <Loader2Icon className="animate-spin" /> : <Trash2Icon />}
+              </Button>
+            )}
+            <Button type="submit" disabled={!dirty || saving}>
+              {saving && <Loader2Icon data-icon="inline-start" className="animate-spin" />}
+              {isNew ? "Create persona" : "Save"}
+            </Button>
+          </div>
+        </div>
+
+        {error && <p className="text-sm text-destructive">{error}</p>}
+
+        <div className="flex flex-col gap-2">
+          <Label htmlFor="persona-name">Persona name</Label>
+          <Input
+            id="persona-name"
+            value={draft.name}
+            maxLength={60}
+            placeholder="e.g. Support agent"
+            autoComplete="off"
+            onChange={(e) => set("name")(e.target.value)}
+          />
+        </div>
+
+        <Section
+          step={1}
+          title="System prompt"
+          description="How the persona should think, speak and behave."
+        >
+          <Textarea
+            value={draft.systemPrompt}
+            maxLength={20000}
+            rows={8}
+            placeholder="You are a friendly product specialist. Keep answers short and…"
+            className="min-h-40"
+            onChange={(e) => set("systemPrompt")(e.target.value)}
+          />
+          <p className="self-end text-xs text-muted-foreground">
+            {draft.systemPrompt.length.toLocaleString()} / 20,000
+          </p>
+        </Section>
+
+        <Section
+          step={2}
+          title="Avatar"
+          description="The face this persona speaks through."
+          active={panel === "avatar"}
+          action={
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-expanded={panel === "avatar"}
+              onClick={() => setPanel(panel === "avatar" ? null : "avatar")}
+            >
+              {selectedAvatar ? "Change" : "Choose avatar"}
+            </Button>
+          }
+        >
+          {selectedAvatar ? (
+            <SelectedRow
+              media={
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={selectedAvatar.imageUrl}
+                  alt=""
+                  className="size-10 rounded-2xl object-cover"
+                />
+              }
+              title={selectedAvatar.name}
+              subtitle={<span className="font-mono">{selectedAvatar.id}</span>}
+              onClear={() => set("avatarId")(null)}
+            />
+          ) : (
+            <p className="text-sm text-muted-foreground">No avatar selected.</p>
+          )}
+        </Section>
+
+        <Section
+          step={3}
+          title="Voice"
+          description="How the persona sounds."
+          active={panel === "voice"}
+          action={
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-expanded={panel === "voice"}
+              onClick={() => setPanel(panel === "voice" ? null : "voice")}
+            >
+              {selectedVoice ? "Change" : "Choose voice"}
+            </Button>
+          }
+        >
+          {selectedVoice ? (
+            <SelectedRow
+              media={<VoiceIcon />}
+              title={selectedVoice.name}
+              subtitle={`${selectedVoice.gender} · ${selectedVoice.accent} · ${selectedVoice.tone}`}
+              onClear={() => set("voiceId")(null)}
+            />
+          ) : (
+            <p className="text-sm text-muted-foreground">No voice selected.</p>
+          )}
+        </Section>
+
+        <Section
+          step={4}
+          title="Knowledge"
+          description="Documents the persona can draw on when answering."
+        >
+          <KnowledgeDropzone onFiles={addFiles} />
+          {(visibleDocs.length > 0 || pending.length > 0) && (
+            <ul className="flex flex-col gap-2">
+              {pending.map(({ key, file }) => (
+                <DocumentRow
+                  key={key}
+                  name={file.name}
+                  size={file.size}
+                  badge="Not uploaded"
+                  onRemove={() => setPending((p) => p.filter((x) => x.key !== key))}
+                />
+              ))}
+              {visibleDocs.map((doc) => (
+                <DocumentRow
+                  key={doc.id}
+                  name={doc.filename}
+                  size={doc.size}
+                  href={`/api/personas/${personaId}/documents/${doc.id}`}
+                  onRemove={() => setRemoved((r) => [...r, doc.id])}
+                />
+              ))}
+            </ul>
+          )}
+          {(pending.length > 0 || removed.length > 0) && (
+            <p className="text-xs text-muted-foreground">
+              Document changes are applied when you {isNew ? "create" : "save"} the persona.
+            </p>
+          )}
+        </Section>
+      </form>
+
+      {/* Picker panel, opened beside the avatar view */}
+      {panel === "avatar" && (
+        <AvatarPicker
+          avatars={avatars}
+          selectedId={draft.avatarId}
+          onSelect={(id) => {
+            set("avatarId")(id);
+            setPanel(null);
+          }}
+          onClose={() => setPanel(null)}
+        />
+      )}
+      {panel === "voice" && (
+        <VoicePicker
+          selectedId={draft.voiceId}
+          onSelect={(id) => {
+            set("voiceId")(id);
+            setPanel(null);
+          }}
+          onClose={() => setPanel(null)}
+        />
+      )}
+
+      {/* Avatar view */}
+      <AvatarView
+        avatar={selectedAvatar}
+        voice={selectedVoice}
+        personaName={draft.name.trim()}
+        documentCount={visibleDocs.length + pending.length}
+        onChooseAvatar={() => setPanel("avatar")}
+      />
+    </div>
+  );
+}
+
+function pick(obj) {
+  return {
+    name: obj.name ?? "",
+    systemPrompt: obj.systemPrompt ?? "",
+    avatarId: obj.avatarId ?? null,
+    voiceId: obj.voiceId ?? null,
+  };
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function Section({ step, title, description, action, active, children }) {
+  return (
+    <section
+      className={cn(
+        "flex flex-col gap-4 rounded-3xl bg-card p-5 ring-1 ring-foreground/5 transition",
+        active && "ring-primary/40",
+      )}
+    >
+      <div className="flex items-start justify-between gap-4">
+        <div className="flex gap-3">
+          <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-medium text-primary-foreground">
+            {step}
+          </span>
+          <div>
+            <h2 className="font-medium">{title}</h2>
+            <p className="text-sm text-muted-foreground">{description}</p>
+          </div>
+        </div>
+        {action}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function SelectedRow({ media, title, subtitle, onClear }) {
+  return (
+    <div className="flex items-center gap-3 rounded-3xl bg-muted/60 p-2 pr-3">
+      {media}
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-medium">{title}</p>
+        <p className="truncate text-xs text-muted-foreground">{subtitle}</p>
+      </div>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-sm"
+        onClick={onClear}
+        aria-label={`Remove ${title}`}
+      >
+        <XIcon />
+      </Button>
+    </div>
+  );
+}
+
+function VoiceIcon({ className }) {
+  return (
+    <span
+      className={cn(
+        "flex size-10 shrink-0 items-center justify-center rounded-2xl bg-primary/10 text-primary",
+        className,
+      )}
+    >
+      <AudioLinesIcon className="size-5" />
+    </span>
+  );
+}
+
+function KnowledgeDropzone({ onFiles }) {
+  const inputRef = useRef(null);
+  const [over, setOver] = useState(false);
+
+  return (
+    <div
+      onDragOver={(e) => {
+        e.preventDefault();
+        setOver(true);
+      }}
+      onDragLeave={() => setOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setOver(false);
+        onFiles(e.dataTransfer.files);
+      }}
+      className={cn(
+        "flex flex-col items-center gap-2 rounded-3xl border border-dashed px-6 py-8 text-center transition",
+        over && "border-primary bg-primary/5",
+      )}
+    >
+      <UploadIcon className="size-5 text-muted-foreground" />
+      <p className="text-sm">
+        Drag files here or{" "}
+        <button
+          type="button"
+          className="font-medium text-primary underline-offset-4 hover:underline"
+          onClick={() => inputRef.current?.click()}
+        >
+          browse
+        </button>
+      </p>
+      <p className="text-xs text-muted-foreground">
+        PDF, DOC, DOCX, Markdown, CSV, JSON or LOG · up to{" "}
+        {formatBytes(MAX_DOCUMENT_BYTES)} each · {MAX_DOCUMENTS} files max
+      </p>
+      <input
+        ref={inputRef}
+        type="file"
+        multiple
+        accept={KNOWLEDGE_ACCEPT}
+        className="hidden"
+        onChange={(e) => {
+          onFiles(e.target.files);
+          e.target.value = "";
+        }}
+      />
+    </div>
+  );
+}
+
+function DocumentRow({ name, size, href, badge, onRemove }) {
+  return (
+    <li className="flex items-center gap-3 rounded-2xl bg-muted/60 py-2 pr-2 pl-3">
+      <FileTextIcon className="size-4 shrink-0 text-muted-foreground" />
+      <div className="min-w-0 flex-1">
+        {href ? (
+          <a href={href} className="block truncate text-sm font-medium hover:underline">
+            {name}
+          </a>
+        ) : (
+          <p className="truncate text-sm font-medium">{name}</p>
+        )}
+        <p className="text-xs text-muted-foreground">{formatBytes(size)}</p>
+      </div>
+      {badge && <Badge variant="outline">{badge}</Badge>}
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-sm"
+        onClick={onRemove}
+        aria-label={`Remove ${name}`}
+      >
+        <XIcon />
+      </Button>
+    </li>
+  );
+}
+
+function PanelShell({ title, description, onClose, children }) {
+  return (
+    <aside className="flex shrink-0 flex-col border-t bg-background duration-200 animate-in fade-in slide-in-from-right-4 lg:w-80 lg:border-t-0 lg:border-l">
+      <div className="flex items-start justify-between gap-2 border-b p-4">
+        <div>
+          <h2 className="font-medium">{title}</h2>
+          <p className="text-xs text-muted-foreground">{description}</p>
+        </div>
+        <Button variant="ghost" size="icon-sm" onClick={onClose} aria-label="Close">
+          <XIcon />
+        </Button>
+      </div>
+      <div className="flex-1 p-4 lg:overflow-y-auto">{children}</div>
+    </aside>
+  );
+}
+
+function AvatarPicker({ avatars, selectedId, onSelect, onClose }) {
+  return (
+    <PanelShell title="Choose an avatar" description="Your avatars" onClose={onClose}>
+      {avatars === null ? (
+        <div className="flex justify-center py-8 text-muted-foreground">
+          <Loader2Icon className="size-5 animate-spin" />
+        </div>
+      ) : avatars.length === 0 ? (
+        <div className="flex flex-col items-center gap-3 py-8 text-center text-sm text-muted-foreground">
+          <UserRoundIcon className="size-6" />
+          <p>You don&apos;t have any avatars yet.</p>
+          <Button size="sm" variant="outline" nativeButton={false} render={<Link href="/dashboard/avatars" />}>
+            Create an avatar
+          </Button>
+        </div>
+      ) : (
+        <ul className="grid grid-cols-2 gap-3">
+          {avatars.map((avatar) => {
+            const selected = avatar.id === selectedId;
+            return (
+              <li key={avatar.id}>
+                <button
+                  type="button"
+                  onClick={() => onSelect(avatar.id)}
+                  aria-pressed={selected}
+                  className={cn(
+                    "relative flex w-full flex-col overflow-hidden rounded-2xl bg-card text-left ring-1 ring-foreground/5 transition hover:ring-primary/40 focus-visible:ring-3 focus-visible:ring-ring/30 focus-visible:outline-none",
+                    selected && "ring-2 ring-primary hover:ring-primary",
+                  )}
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={avatar.imageUrl}
+                    alt=""
+                    loading="lazy"
+                    className="aspect-square w-full object-cover"
+                  />
+                  <span className="truncate px-2 py-1.5 text-xs font-medium">
+                    {avatar.name}
+                  </span>
+                  {selected && <SelectedCheck className="absolute top-2 right-2" />}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </PanelShell>
+  );
+}
+
+function VoicePicker({ selectedId, onSelect, onClose }) {
+  return (
+    <PanelShell
+      title="Choose a voice"
+      description={`${VOICES.length} voices available`}
+      onClose={onClose}
+    >
+      <ul className="flex flex-col gap-2">
+        {VOICES.map((voice) => {
+          const selected = voice.id === selectedId;
+          return (
+            <li key={voice.id}>
+              <button
+                type="button"
+                onClick={() => onSelect(voice.id)}
+                aria-pressed={selected}
+                className={cn(
+                  "flex w-full items-center gap-3 rounded-2xl p-2 text-left ring-1 ring-foreground/5 transition hover:bg-muted/60 focus-visible:ring-3 focus-visible:ring-ring/30 focus-visible:outline-none",
+                  selected && "bg-primary/5 ring-2 ring-primary",
+                )}
+              >
+                <VoiceIcon />
+                <span className="min-w-0 flex-1">
+                  <span className="block text-sm font-medium">{voice.name}</span>
+                  <span className="block truncate text-xs text-muted-foreground">
+                    {voice.gender} · {voice.accent}
+                  </span>
+                  <span className="block truncate text-xs text-muted-foreground">
+                    {voice.tone}
+                  </span>
+                </span>
+                {selected && <SelectedCheck />}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </PanelShell>
+  );
+}
+
+function SelectedCheck({ className }) {
+  return (
+    <span
+      className={cn(
+        "flex size-5 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground",
+        className,
+      )}
+    >
+      <CheckIcon className="size-3" />
+    </span>
+  );
+}
+
+function AvatarView({ avatar, voice, personaName, documentCount, onChooseAvatar }) {
+  return (
+    <aside className="flex shrink-0 flex-col gap-4 border-t bg-sidebar p-5 lg:w-[22rem] lg:overflow-y-auto lg:border-t-0 lg:border-l">
+      <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+        Avatar view
+      </p>
+      {avatar ? (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          src={avatar.imageUrl}
+          alt={avatar.name}
+          className="aspect-[3/4] w-full rounded-3xl object-cover ring-1 ring-foreground/10"
+        />
+      ) : (
+        <button
+          type="button"
+          onClick={onChooseAvatar}
+          className="flex aspect-[3/4] w-full flex-col items-center justify-center gap-2 rounded-3xl border border-dashed text-sm text-muted-foreground transition hover:border-primary hover:text-foreground"
+        >
+          <UserRoundIcon className="size-8" />
+          Choose an avatar
+        </button>
+      )}
+      <div className="flex flex-col gap-1">
+        <p className="truncate text-lg font-semibold">
+          {personaName || "Untitled persona"}
+        </p>
+        {avatar && (
+          <p className="truncate text-sm text-muted-foreground">
+            Avatar: {avatar.name}
+          </p>
+        )}
+      </div>
+      <dl className="flex flex-col gap-2 text-sm">
+        <div className="flex items-center justify-between gap-2 rounded-2xl bg-background/70 px-3 py-2">
+          <dt className="flex items-center gap-2 text-muted-foreground">
+            <AudioLinesIcon className="size-4" />
+            Voice
+          </dt>
+          <dd className="truncate font-medium">
+            {voice ? `${voice.name} · ${voice.accent}` : "—"}
+          </dd>
+        </div>
+        <div className="flex items-center justify-between gap-2 rounded-2xl bg-background/70 px-3 py-2">
+          <dt className="flex items-center gap-2 text-muted-foreground">
+            <FileTextIcon className="size-4" />
+            Knowledge
+          </dt>
+          <dd className="font-medium">
+            {documentCount} {documentCount === 1 ? "document" : "documents"}
+          </dd>
+        </div>
+      </dl>
+    </aside>
+  );
+}
