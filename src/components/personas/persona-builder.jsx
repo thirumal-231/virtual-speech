@@ -9,6 +9,7 @@ import {
   CheckIcon,
   FileTextIcon,
   CircleAlertIcon,
+  MessageCircleIcon,
   Loader2Icon,
   PlayIcon,
   RefreshCwIcon,
@@ -26,6 +27,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { voiceDetails, voiceName } from "@/lib/voice-format";
+import { PersonaChatPanel } from "@/components/personas/persona-chat-panel";
 import {
   KNOWLEDGE_ACCEPT,
   KNOWLEDGE_TYPES,
@@ -64,7 +66,8 @@ function Builder({ personaId, initialAvatarId }) {
   const [voices, setVoices] = useState(null); // null while loading
   const [voicesError, setVoicesError] = useState(null); // { message, offline }
   const player = useAudioPlayer();
-  const [panel, setPanel] = useState(null); // "avatar" | "voice" | null
+  const [panel, setPanel] = useState(null); // "avatar" | "voice" | "chat" | null
+  const [chat, setChat] = useState([]); // test chat messages
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState("");
@@ -138,6 +141,34 @@ function Builder({ personaId, initialAvatarId }) {
   }, [hasUnsaved]);
 
   const visibleDocs = documents.filter((d) => !removed.includes(d.id));
+  const indexing = documents.some(
+    (d) => d.indexStatus === "pending" || d.indexStatus === "processing",
+  );
+
+  // Poll while documents are being embedded so their status stays current.
+  useEffect(() => {
+    if (isNew || !indexing) return;
+    const timer = setInterval(async () => {
+      const res = await fetch(`/api/personas/${personaId}/documents`).catch(() => null);
+      if (!res?.ok) return;
+      const { documents: fresh } = await res.json();
+      setDocuments((docs) => {
+        const byId = new Map(fresh.map((d) => [d.id, d]));
+        return docs.map((d) => byId.get(d.id) ?? d);
+      });
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [isNew, indexing, personaId]);
+
+  async function reindex(docId) {
+    const res = await fetch(`/api/personas/${personaId}/documents/${docId}/reindex`, {
+      method: "POST",
+    });
+    if (!res.ok) return toast.error("Couldn't restart indexing.");
+    setDocuments((docs) =>
+      docs.map((d) => (d.id === docId ? { ...d, indexStatus: "pending", indexError: null } : d)),
+    );
+  }
   const selectedAvatar =
     avatars?.find((a) => a.id === draft.avatarId) ??
     (saved?.avatar?.id === draft.avatarId ? saved.avatar : null);
@@ -148,6 +179,18 @@ function Builder({ personaId, initialAvatarId }) {
     saved?.voice,
   );
   const canTestVoice = Boolean(selectedVoice?.name && !selectedVoice.status);
+
+  // Chat replies are spoken in the saved persona's voice, if it's available.
+  const chatVoice = saved?.voice?.name && !saved.voice.status ? saved.voice : null;
+  function speakReply(key, text) {
+    player.play(key, () =>
+      fetchAudio("/api/speech", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: text.slice(0, 4000), voiceId: chatVoice.id }),
+      }),
+    );
+  }
 
   function testVoice() {
     const name = draft.name.trim();
@@ -464,6 +507,8 @@ function Builder({ personaId, initialAvatarId }) {
                   name={doc.filename}
                   size={doc.size}
                   href={`/api/personas/${personaId}/documents/${doc.id}`}
+                  index={doc}
+                  onReindex={() => reindex(doc.id)}
                   onRemove={() => setRemoved((r) => [...r, doc.id])}
                 />
               ))}
@@ -503,6 +548,18 @@ function Builder({ personaId, initialAvatarId }) {
           onClose={() => setPanel(null)}
         />
       )}
+      {panel === "chat" && !isNew && (
+        <PersonaChatPanel
+          personaId={personaId}
+          personaName={saved.name}
+          messages={chat}
+          setMessages={setChat}
+          unsaved={dirty}
+          speak={chatVoice ? speakReply : null}
+          speakState={player.stateFor}
+          onClose={() => setPanel(null)}
+        />
+      )}
 
       {/* Avatar view */}
       <AvatarView
@@ -511,6 +568,8 @@ function Builder({ personaId, initialAvatarId }) {
         personaName={draft.name.trim()}
         documentCount={visibleDocs.length + pending.length}
         onChooseAvatar={() => setPanel("avatar")}
+        onOpenChat={isNew ? null : () => setPanel(panel === "chat" ? null : "chat")}
+        chatOpen={panel === "chat"}
       />
     </div>
   );
@@ -766,7 +825,50 @@ function KnowledgeDropzone({ onFiles }) {
   );
 }
 
-function DocumentRow({ name, size, href, badge, onRemove }) {
+const INDEX_LABELS = {
+  pending: "Queued",
+  processing: "Indexing",
+  failed: "Index failed",
+  unsupported: "Not indexed",
+};
+
+function IndexStatus({ index, onReindex }) {
+  const { indexStatus: status, indexError: error, chunkCount } = index;
+  if (status === "ready")
+    return (
+      <Badge variant="secondary" title="Embedded locally with Ollama">
+        <CheckIcon data-icon="inline-start" />
+        {chunkCount} {chunkCount === 1 ? "chunk" : "chunks"}
+      </Badge>
+    );
+  const busy = status === "pending" || status === "processing";
+  return (
+    <>
+      <Badge variant={busy ? "outline" : "destructive"} title={error || undefined}>
+        {busy ? (
+          <Loader2Icon data-icon="inline-start" className="animate-spin" />
+        ) : (
+          <CircleAlertIcon data-icon="inline-start" />
+        )}
+        {INDEX_LABELS[status] ?? status}
+      </Badge>
+      {status === "failed" && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          onClick={onReindex}
+          aria-label="Retry indexing"
+          title={error ? `Retry: ${error}` : "Retry indexing"}
+        >
+          <RefreshCwIcon />
+        </Button>
+      )}
+    </>
+  );
+}
+
+function DocumentRow({ name, size, href, badge, index, onReindex, onRemove }) {
   return (
     <li className="flex items-center gap-3 rounded-2xl bg-muted/60 py-2 pr-2 pl-3">
       <FileTextIcon className="size-4 shrink-0 text-muted-foreground" />
@@ -778,9 +880,13 @@ function DocumentRow({ name, size, href, badge, onRemove }) {
         ) : (
           <p className="truncate text-sm font-medium">{name}</p>
         )}
-        <p className="text-xs text-muted-foreground">{formatBytes(size)}</p>
+        <p className="truncate text-xs text-muted-foreground">
+          {formatBytes(size)}
+          {index?.indexError && index.indexStatus !== "ready" && ` · ${index.indexError}`}
+        </p>
       </div>
       {badge && <Badge variant="outline">{badge}</Badge>}
+      {index && <IndexStatus index={index} onReindex={onReindex} />}
       <Button
         type="button"
         variant="ghost"
@@ -970,7 +1076,15 @@ function SelectedCheck({ className }) {
   );
 }
 
-function AvatarView({ avatar, voice, personaName, documentCount, onChooseAvatar }) {
+function AvatarView({
+  avatar,
+  voice,
+  personaName,
+  documentCount,
+  onChooseAvatar,
+  onOpenChat,
+  chatOpen,
+}) {
   return (
     <aside className="flex shrink-0 flex-col gap-4 border-t bg-sidebar p-5 lg:w-[22rem] lg:overflow-y-auto lg:border-t-0 lg:border-l">
       <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
@@ -1023,6 +1137,17 @@ function AvatarView({ avatar, voice, personaName, documentCount, onChooseAvatar 
           </dd>
         </div>
       </dl>
+      {onOpenChat && (
+        <Button
+          type="button"
+          variant={chatOpen ? "secondary" : "outline"}
+          onClick={onOpenChat}
+          aria-expanded={chatOpen}
+        >
+          <MessageCircleIcon data-icon="inline-start" />
+          {chatOpen ? "Close test chat" : "Test chat"}
+        </Button>
+      )}
     </aside>
   );
 }
