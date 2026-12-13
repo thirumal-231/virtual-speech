@@ -1,11 +1,13 @@
 import { Suspense } from "react";
-import { SignUp } from "@clerk/nextjs";
+import { SignUpForm } from "@/components/auth/sign-up-form";
+
+export const metadata = { title: "Sign up · Virtual Speech" };
 
 export default function SignUpPage() {
   return (
     <div className="flex flex-1 items-center justify-center p-6">
       <Suspense>
-        <SignUp />
+        <SignUpForm />
       </Suspense>
     </div>
   );
