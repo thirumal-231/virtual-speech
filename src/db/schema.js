@@ -46,7 +46,7 @@ export const personas = pgTable(
     avatarId: text("avatar_id").references(() => avatars.id, {
       onDelete: "set null",
     }),
-    // Id from the voice catalog in src/lib/voices.js
+    // VoiceStudio voice profile id (see src/lib/voicestudio.js)
     voiceId: text("voice_id"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()

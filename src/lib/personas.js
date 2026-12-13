@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { and, count, desc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { avatars, personaDocuments, personas } from "@/db/schema";
-import { getVoice } from "@/lib/voices";
+import { VoiceStudioOfflineError, listVoices } from "@/lib/voicestudio";
 
 export const MAX_PERSONA_NAME_LENGTH = 60;
 export const MAX_SYSTEM_PROMPT_LENGTH = 20_000;
@@ -45,7 +45,28 @@ function selectPersonas() {
     .leftJoin(docCount, eq(docCount.personaId, personas.id));
 }
 
-function toPersonaDto(row) {
+/**
+ * VoiceStudio voices keyed by id, or null if VoiceStudio isn't running, so
+ * personas still load without it (their voice then shows as unknown).
+ */
+async function voicesById() {
+  try {
+    return new Map((await listVoices()).map((v) => [v.id, v]));
+  } catch (err) {
+    if (err instanceof VoiceStudioOfflineError) return null;
+    throw err;
+  }
+}
+
+// voice: the VoiceStudio voice, or { id, name: null, status } when it can't be
+// shown: "offline" (VoiceStudio not running) or "missing" (deleted there).
+function resolveVoice(voiceId, voices) {
+  if (!voiceId) return null;
+  if (!voices) return { id: voiceId, name: null, status: "offline" };
+  return voices.get(voiceId) ?? { id: voiceId, name: null, status: "missing" };
+}
+
+function toPersonaDto(row, voices) {
   return {
     id: row.id,
     name: row.name,
@@ -59,7 +80,7 @@ function toPersonaDto(row) {
           imageUrl: `/api/avatars/${row.avatarId}/image?v=${new Date(row.avatarUpdatedAt).getTime()}`,
         }
       : null,
-    voice: getVoice(row.voiceId),
+    voice: resolveVoice(row.voiceId, voices),
     documentCount: row.documentCount,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -103,8 +124,14 @@ export async function validatePersonaInput(userId, body, { partial }) {
 
   if ("voiceId" in body) {
     if (body.voiceId === null) values.voiceId = null;
-    else if (!getVoice(body.voiceId)) return { error: "Voice not found." };
-    else values.voiceId = body.voiceId;
+    else {
+      const voiceId = String(body.voiceId);
+      const voices = await voicesById();
+      if (!voices)
+        return { error: "VoiceStudio isn't running, so the voice can't be checked. Open VoiceStudio and try again." };
+      if (!voices.has(voiceId)) return { error: "Voice not found in VoiceStudio." };
+      values.voiceId = voiceId;
+    }
   }
 
   return { values };
@@ -123,17 +150,21 @@ async function syncAvatarPersona(tx, avatarIds) {
 }
 
 export async function listPersonas(userId) {
-  const rows = await selectPersonas()
-    .where(eq(personas.userId, userId))
-    .orderBy(desc(personas.updatedAt));
-  return rows.map(toPersonaDto);
+  const [rows, voices] = await Promise.all([
+    selectPersonas()
+      .where(eq(personas.userId, userId))
+      .orderBy(desc(personas.updatedAt)),
+    voicesById(),
+  ]);
+  return rows.map((row) => toPersonaDto(row, voices));
 }
 
 export async function getPersona(userId, id) {
-  const [row] = await selectPersonas().where(
-    and(eq(personas.id, id), eq(personas.userId, userId)),
-  );
-  return row ? toPersonaDto(row) : null;
+  const [[row], voices] = await Promise.all([
+    selectPersonas().where(and(eq(personas.id, id), eq(personas.userId, userId))),
+    voicesById(),
+  ]);
+  return row ? toPersonaDto(row, voices) : null;
 }
 
 export async function createPersona(userId, values) {

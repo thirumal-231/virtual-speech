@@ -11,6 +11,7 @@ import {
   VenetianMaskIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { voiceName } from "@/lib/voice-format";
 
 export function PersonasView() {
   const [personas, setPersonas] = useState([]);
@@ -114,7 +115,7 @@ function PersonaCard({ persona }) {
         <div className="flex items-center gap-3 text-xs text-muted-foreground">
           <span className="flex min-w-0 items-center gap-1">
             <AudioLinesIcon className="size-3 shrink-0" />
-            <span className="truncate">{persona.voice?.name ?? "No voice"}</span>
+            <span className="truncate">{voiceName(persona.voice) ?? "No voice"}</span>
           </span>
           <span className="flex shrink-0 items-center gap-1">
             <FileTextIcon className="size-3" />
