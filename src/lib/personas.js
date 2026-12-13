@@ -212,6 +212,10 @@ const documentColumns = {
   filename: personaDocuments.filename,
   mime: personaDocuments.mime,
   size: personaDocuments.size,
+  indexStatus: personaDocuments.indexStatus,
+  indexError: personaDocuments.indexError,
+  chunkCount: personaDocuments.chunkCount,
+  indexedAt: personaDocuments.indexedAt,
   createdAt: personaDocuments.createdAt,
 };
 
@@ -221,6 +225,15 @@ const ownedDoc = (userId, personaId, docId) =>
     eq(personaDocuments.personaId, personaId),
     eq(personaDocuments.userId, userId),
   );
+
+/** Just what chat needs, without the VoiceStudio lookup getPersona does. */
+export async function getPersonaForChat(userId, id) {
+  const [row] = await db
+    .select({ id: personas.id, name: personas.name, systemPrompt: personas.systemPrompt })
+    .from(personas)
+    .where(and(eq(personas.id, id), eq(personas.userId, userId)));
+  return row ?? null;
+}
 
 export async function personaExists(userId, id) {
   const [row] = await db

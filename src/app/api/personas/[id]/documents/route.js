@@ -1,3 +1,4 @@
+import { after } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import {
   addDocument,
@@ -11,6 +12,7 @@ import {
   MAX_DOCUMENT_BYTES,
   fileExtension,
 } from "@/lib/knowledge";
+import { documentsNeedingIndex, indexDocuments } from "@/lib/knowledge-index";
 
 const unauthorized = () =>
   Response.json({ error: "Unauthorized" }, { status: 401 });
@@ -24,6 +26,12 @@ export async function GET(_request, { params }) {
   const { id } = await params;
 
   if (!(await personaExists(userId, id))) return notFound();
+
+  // Resume indexing that a server restart interrupted, and re-embed documents
+  // indexed with a different model. Runs after the response is sent.
+  const stale = await documentsNeedingIndex(id);
+  if (stale.length) after(() => indexDocuments(stale));
+
   return Response.json({ documents: await listDocuments(userId, id) });
 }
 
@@ -64,5 +72,7 @@ export async function POST(request, { params }) {
     mime,
     data: Buffer.from(await file.arrayBuffer()),
   });
+  // Embed with the local Ollama model once the upload has been answered.
+  after(() => indexDocuments([document.id]));
   return Response.json({ document }, { status: 201 });
 }
