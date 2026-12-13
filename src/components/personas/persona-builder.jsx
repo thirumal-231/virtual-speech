@@ -8,7 +8,11 @@ import {
   AudioLinesIcon,
   CheckIcon,
   FileTextIcon,
+  CircleAlertIcon,
   Loader2Icon,
+  PlayIcon,
+  RefreshCwIcon,
+  SquareIcon,
   Trash2Icon,
   UploadIcon,
   UserRoundIcon,
@@ -21,7 +25,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { VOICES, getVoice } from "@/lib/voices";
+import { voiceDetails, voiceName } from "@/lib/voice-format";
 import {
   KNOWLEDGE_ACCEPT,
   KNOWLEDGE_TYPES,
@@ -57,6 +61,9 @@ function Builder({ personaId, initialAvatarId }) {
   const [pending, setPending] = useState([]); // [{ key, file }]
   const [removed, setRemoved] = useState([]); // document ids
   const [avatars, setAvatars] = useState(null);
+  const [voices, setVoices] = useState(null); // null while loading
+  const [voicesError, setVoicesError] = useState(null); // { message, offline }
+  const player = useAudioPlayer();
   const [panel, setPanel] = useState(null); // "avatar" | "voice" | null
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -68,6 +75,21 @@ function Builder({ personaId, initialAvatarId }) {
       .then((data) => setAvatars(data.avatars))
       .catch(() => setAvatars([]));
   }, []);
+
+  function applyVoices({ voices, error }) {
+    setVoices(voices);
+    setVoicesError(error);
+  }
+
+  useEffect(() => {
+    fetchVoices().then(applyVoices);
+  }, []);
+
+  function reloadVoices() {
+    setVoices(null);
+    setVoicesError(null);
+    fetchVoices().then(applyVoices);
+  }
 
   useEffect(() => {
     if (isNew) return;
@@ -119,7 +141,27 @@ function Builder({ personaId, initialAvatarId }) {
   const selectedAvatar =
     avatars?.find((a) => a.id === draft.avatarId) ??
     (saved?.avatar?.id === draft.avatarId ? saved.avatar : null);
-  const selectedVoice = getVoice(draft.voiceId);
+  const selectedVoice = resolveSelectedVoice(
+    draft.voiceId,
+    voices,
+    voicesError,
+    saved?.voice,
+  );
+  const canTestVoice = Boolean(selectedVoice?.name && !selectedVoice.status);
+
+  function testVoice() {
+    const name = draft.name.trim();
+    const text = name
+      ? `Hi, I'm ${name}. This is how I'll sound when we talk.`
+      : "Hi there. This is how I'll sound when we talk.";
+    player.play(`test:${selectedVoice.id}`, () =>
+      fetchAudio("/api/speech", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, voiceId: selectedVoice.id }),
+      }),
+    );
+  }
 
   const set = (key) => (value) => setDraft((d) => ({ ...d, [key]: value }));
 
@@ -380,9 +422,19 @@ function Builder({ personaId, initialAvatarId }) {
           {selectedVoice ? (
             <SelectedRow
               media={<VoiceIcon />}
-              title={selectedVoice.name}
-              subtitle={`${selectedVoice.gender} · ${selectedVoice.accent} · ${selectedVoice.tone}`}
+              title={voiceName(selectedVoice)}
+              subtitle={voiceDetails(selectedVoice)}
               onClear={() => set("voiceId")(null)}
+              extra={
+                canTestVoice && (
+                  <PlayButton
+                    label="Test voice"
+                    showLabel
+                    state={player.stateFor(`test:${selectedVoice.id}`)}
+                    onClick={testVoice}
+                  />
+                )
+              }
             />
           ) : (
             <p className="text-sm text-muted-foreground">No voice selected.</p>
@@ -439,6 +491,10 @@ function Builder({ personaId, initialAvatarId }) {
       )}
       {panel === "voice" && (
         <VoicePicker
+          voices={voices}
+          error={voicesError}
+          onRetry={reloadVoices}
+          player={player}
           selectedId={draft.voiceId}
           onSelect={(id) => {
             set("voiceId")(id);
@@ -467,6 +523,130 @@ function pick(obj) {
     avatarId: obj.avatarId ?? null,
     voiceId: obj.voiceId ?? null,
   };
+}
+
+async function fetchVoices() {
+  try {
+    const res = await fetch("/api/voices");
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) return { voices: data.voices, error: null };
+    return {
+      voices: [],
+      error: {
+        message: data.error || "Couldn't load voices.",
+        offline: data.code === "voicestudio_offline",
+      },
+    };
+  } catch {
+    return { voices: [], error: { message: "Couldn't load voices.", offline: false } };
+  }
+}
+
+// The voice to show for the draft's voiceId. While the library is loading or
+// VoiceStudio is unreachable, fall back to what the server resolved on load.
+function resolveSelectedVoice(id, voices, voicesError, savedVoice) {
+  if (!id) return null;
+  const found = voices?.find((v) => v.id === id);
+  if (found) return found;
+  if (savedVoice?.id === id && (voices === null || voicesError)) return savedVoice;
+  return { id, name: null, status: voicesError?.offline ? "offline" : "missing" };
+}
+
+/** Fetches audio and returns an object URL; throws with the API's message. */
+async function fetchAudio(url, init) {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || "Couldn't load audio.");
+  }
+  return URL.createObjectURL(await res.blob());
+}
+
+/** Plays one clip at a time. `play(key, load)` toggles; load returns a URL. */
+function useAudioPlayer() {
+  const audioRef = useRef(null);
+  const urlRef = useRef(null);
+  const requestRef = useRef(0);
+  const [current, setCurrent] = useState({ key: null, loading: false });
+
+  function release() {
+    audioRef.current?.pause();
+    audioRef.current = null;
+    if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+    urlRef.current = null;
+  }
+
+  function stop() {
+    requestRef.current++;
+    release();
+    setCurrent({ key: null, loading: false });
+  }
+
+  async function play(key, load) {
+    if (current.key === key) return stop();
+    release();
+    const request = ++requestRef.current;
+    setCurrent({ key, loading: true });
+    try {
+      const url = await load();
+      if (request !== requestRef.current) return URL.revokeObjectURL(url);
+      urlRef.current = url;
+      const audio = new Audio(url);
+      audioRef.current = audio;
+      audio.onended = () => request === requestRef.current && stop();
+      await audio.play();
+      if (request === requestRef.current) setCurrent({ key, loading: false });
+    } catch (err) {
+      if (request !== requestRef.current) return;
+      release();
+      setCurrent({ key: null, loading: false });
+      toast.error(err.message || "Couldn't play audio.");
+    }
+  }
+
+  useEffect(
+    () => () => {
+      requestRef.current++;
+      audioRef.current?.pause();
+      if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+    },
+    [],
+  );
+
+  return {
+    play,
+    stop,
+    stateFor: (key) =>
+      current.key !== key ? "idle" : current.loading ? "loading" : "playing",
+  };
+}
+
+function PlayButton({ label, state, onClick, showLabel = false }) {
+  const icon =
+    state === "loading" ? (
+      <Loader2Icon className="animate-spin" />
+    ) : state === "playing" ? (
+      <SquareIcon />
+    ) : (
+      <PlayIcon />
+    );
+  const text = state === "idle" ? label : state === "loading" ? "Generating…" : "Stop";
+  return showLabel ? (
+    <Button type="button" variant="outline" size="sm" onClick={onClick}>
+      {icon}
+      {text}
+    </Button>
+  ) : (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon-sm"
+      onClick={onClick}
+      aria-label={state === "idle" ? label : "Stop"}
+    >
+      {icon}
+    </Button>
+  );
 }
 
 function formatBytes(bytes) {
@@ -500,7 +680,7 @@ function Section({ step, title, description, action, active, children }) {
   );
 }
 
-function SelectedRow({ media, title, subtitle, onClear }) {
+function SelectedRow({ media, title, subtitle, onClear, extra }) {
   return (
     <div className="flex items-center gap-3 rounded-3xl bg-muted/60 p-2 pr-3">
       {media}
@@ -508,6 +688,7 @@ function SelectedRow({ media, title, subtitle, onClear }) {
         <p className="truncate text-sm font-medium">{title}</p>
         <p className="truncate text-xs text-muted-foreground">{subtitle}</p>
       </div>
+      {extra}
       <Button
         type="button"
         variant="ghost"
@@ -681,43 +862,97 @@ function AvatarPicker({ avatars, selectedId, onSelect, onClose }) {
   );
 }
 
-function VoicePicker({ selectedId, onSelect, onClose }) {
+function VoicePicker({ voices, error, onRetry, player, selectedId, onSelect, onClose }) {
+  const description =
+    voices === null
+      ? "Loading voices from VoiceStudio…"
+      : error
+        ? "VoiceStudio voice library"
+        : `${voices.length} ${voices.length === 1 ? "voice" : "voices"} in VoiceStudio`;
+
   return (
-    <PanelShell
-      title="Choose a voice"
-      description={`${VOICES.length} voices available`}
-      onClose={onClose}
-    >
-      <ul className="flex flex-col gap-2">
-        {VOICES.map((voice) => {
-          const selected = voice.id === selectedId;
-          return (
-            <li key={voice.id}>
-              <button
-                type="button"
-                onClick={() => onSelect(voice.id)}
-                aria-pressed={selected}
-                className={cn(
-                  "flex w-full items-center gap-3 rounded-2xl p-2 text-left ring-1 ring-foreground/5 transition hover:bg-muted/60 focus-visible:ring-3 focus-visible:ring-ring/30 focus-visible:outline-none",
-                  selected && "bg-primary/5 ring-2 ring-primary",
-                )}
-              >
-                <VoiceIcon />
-                <span className="min-w-0 flex-1">
-                  <span className="block text-sm font-medium">{voice.name}</span>
-                  <span className="block truncate text-xs text-muted-foreground">
-                    {voice.gender} · {voice.accent}
-                  </span>
-                  <span className="block truncate text-xs text-muted-foreground">
-                    {voice.tone}
-                  </span>
-                </span>
-                {selected && <SelectedCheck />}
-              </button>
-            </li>
-          );
-        })}
-      </ul>
+    <PanelShell title="Choose a voice" description={description} onClose={onClose}>
+      {voices === null ? (
+        <div className="flex justify-center py-8 text-muted-foreground">
+          <Loader2Icon className="size-5 animate-spin" />
+        </div>
+      ) : error || voices.length === 0 ? (
+        <div className="flex flex-col items-center gap-3 py-8 text-center text-sm text-muted-foreground">
+          {error ? <CircleAlertIcon className="size-6" /> : <AudioLinesIcon className="size-6" />}
+          <div className="flex flex-col gap-1">
+            <p className="font-medium text-foreground">
+              {error?.offline
+                ? "VoiceStudio isn't running"
+                : error
+                  ? "Couldn't load voices"
+                  : "No voices yet"}
+            </p>
+            <p>
+              {error?.offline
+                ? "Open the VoiceStudio app on this Mac, then try again."
+                : error
+                  ? error.message
+                  : "Clone or design a voice in VoiceStudio, then refresh."}
+            </p>
+          </div>
+          <Button size="sm" variant="outline" onClick={onRetry}>
+            <RefreshCwIcon />
+            {error ? "Try again" : "Refresh"}
+          </Button>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-3">
+          <ul className="flex flex-col gap-2">
+            {voices.map((voice) => {
+              const selected = voice.id === selectedId;
+              const previewKey = `preview:${voice.id}`;
+              return (
+                <li
+                  key={voice.id}
+                  className={cn(
+                    "flex items-center gap-1 rounded-2xl pr-2 ring-1 ring-foreground/5 transition hover:bg-muted/60",
+                    selected && "bg-primary/5 ring-2 ring-primary",
+                  )}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSelect(voice.id)}
+                    aria-pressed={selected}
+                    className="flex min-w-0 flex-1 items-center gap-3 rounded-2xl p-2 text-left focus-visible:ring-3 focus-visible:ring-ring/30 focus-visible:outline-none"
+                  >
+                    <VoiceIcon />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium">{voice.name}</span>
+                      <span className="block truncate text-xs text-muted-foreground">
+                        {voiceDetails(voice)}
+                      </span>
+                      {voice.description && (
+                        <span className="block truncate text-xs text-muted-foreground">
+                          {voice.description}
+                        </span>
+                      )}
+                    </span>
+                    {selected && <SelectedCheck />}
+                  </button>
+                  <PlayButton
+                    label={`Preview ${voice.name}`}
+                    state={player.stateFor(previewKey)}
+                    onClick={() =>
+                      player.play(previewKey, () =>
+                        fetchAudio(`/api/voices/${encodeURIComponent(voice.id)}/preview`),
+                      )
+                    }
+                  />
+                </li>
+              );
+            })}
+          </ul>
+          <Button size="sm" variant="ghost" className="self-center" onClick={onRetry}>
+            <RefreshCwIcon />
+            Refresh
+          </Button>
+        </div>
+      )}
     </PanelShell>
   );
 }
@@ -775,7 +1010,7 @@ function AvatarView({ avatar, voice, personaName, documentCount, onChooseAvatar 
             Voice
           </dt>
           <dd className="truncate font-medium">
-            {voice ? `${voice.name} · ${voice.accent}` : "—"}
+            {voice ? voiceName(voice) : "—"}
           </dd>
         </div>
         <div className="flex items-center justify-between gap-2 rounded-2xl bg-background/70 px-3 py-2">
